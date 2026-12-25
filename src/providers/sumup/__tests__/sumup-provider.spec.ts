@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import SumUpProviderService from "../core/sumup-provider";
+import { BigNumber } from "@medusajs/framework/utils";
 import { SumUpClientError } from "../types";
 import type { SumUpCheckout } from "../types";
 
@@ -790,6 +791,23 @@ describe("SumUpProviderService", () => {
       } as any);
       expect(client.refundTransaction).toHaveBeenCalledWith("txn_paid", 10);
     });
+  });
+
+  it.each([
+    ["raw value", { value: "24.95", precision: 20 }],
+    ["BigNumber", new BigNumber("24.95")],
+  ])("refunds amounts passed as %s (Medusa's automatic refund)", async (_, amount) => {
+    const { service, client } = createService();
+    client.getCheckout.mockResolvedValue(makePaidCheckout());
+    await service.refundPayment({ amount, data: { id: "chk_abc123" } } as any);
+    expect(client.refundTransaction).toHaveBeenCalledWith("txn_001", 24.95);
+  });
+
+  it("still rejects objects that are no amount", async () => {
+    const { service } = createService();
+    await expect(
+      service.refundPayment({ amount: {}, data: { id: "chk_abc123" } } as any),
+    ).rejects.toThrow("positive finite number");
   });
 
   it("ignores webhooks for unknown checkouts instead of throwing", async () => {

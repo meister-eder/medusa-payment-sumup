@@ -1,4 +1,5 @@
 import {
+  BigNumberInput,
   Logger,
   ProviderWebhookPayload,
   WebhookActionResult,
@@ -217,8 +218,13 @@ class SumUpProviderService extends AbstractPaymentProvider {
   private static assertAmount(amount: unknown, ctx: string): number {
     // Use Number() (not parseFloat) so partially-numeric junk like "12abc"
     // is rejected instead of silently becoming 12.
+    // Medusa also passes BigNumber instances and raw `{ value, precision }`
+    // objects, e.g. when it refunds automatically because the cart could not
+    // be completed after the payment.
     const n =
-      typeof amount === "number" ? amount : Number(String(amount).trim());
+      typeof amount === "object" && amount !== null
+        ? SumUpProviderService.bigNumberToNumber(amount)
+        : Number(String(amount).trim());
     if (!Number.isFinite(n) || n <= 0) {
       throw new MedusaError(
         MedusaError.Types.INVALID_DATA,
@@ -229,6 +235,14 @@ class SumUpProviderService extends AbstractPaymentProvider {
     // is never sent to SumUp or used as a refund cap. SumUp's supported
     // currencies are all 2-decimal.
     return Math.round((n + Number.EPSILON) * 100) / 100;
+  }
+
+  private static bigNumberToNumber(value: object): number {
+    try {
+      return new BigNumber(value as BigNumberInput).numeric;
+    } catch {
+      return Number.NaN;
+    }
   }
 
   /**

@@ -23,6 +23,7 @@ Inspired by https://github.com/VariableVic/mollie-payments-medusa and mostly imp
 - **SumUp Checkout**: Creates a hosted SumUp checkout session that customers complete via the SumUp Card Widget or a custom card form.
 - **Webhook Support**: Receives real-time checkout status updates via SumUp webhooks.
 - **Refunds**: Supports full and partial refunds via the SumUp Transactions API.
+- **Amount verification**: A PAID checkout only authorizes/captures the session it was created for — its amount and currency must match the ones stored in the session data.
 - **No extra dependencies**: Uses the native Node.js `fetch` API — no additional HTTP client needed.
 
 ## Prerequisites

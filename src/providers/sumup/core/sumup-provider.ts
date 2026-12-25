@@ -32,7 +32,11 @@ import {
 } from "@medusajs/types";
 import { SumUpClient } from "./sumup-client";
 import { SumUpClientError } from "../types";
-import type { SumUpCheckoutStatus, SumUpProviderOptions } from "../types";
+import type {
+  SumUpCheckout,
+  SumUpCheckoutStatus,
+  SumUpProviderOptions,
+} from "../types";
 
 type InjectedDependencies = {
   logger: Logger;
@@ -243,6 +247,33 @@ class SumUpProviderService extends AbstractPaymentProvider {
   }
 
   /**
+   * Compares a SumUp checkout with the amount/currency stored in the session
+   * data at initiate/update time. Returns a description of the mismatch, or
+   * null when they match. Sessions created before 0.2.1 carry no amount and
+   * are not checked.
+   */
+  private static amountMismatch(
+    checkout: Pick<SumUpCheckout, "amount" | "currency">,
+    data: Record<string, unknown> | undefined,
+  ): string | null {
+    const expectedAmount = data?.amount;
+    const expectedCurrency = data?.currency;
+    if (expectedAmount === undefined || expectedAmount === null) return null;
+    const expected = Math.round(Number(expectedAmount) * 100);
+    const paid = Math.round(Number(checkout.amount) * 100);
+    if (!Number.isFinite(expected) || expected !== paid) {
+      return `checkout amount ${checkout.amount} does not match session amount ${expectedAmount}`;
+    }
+    if (
+      typeof expectedCurrency === "string" &&
+      expectedCurrency.toUpperCase() !== String(checkout.currency).toUpperCase()
+    ) {
+      return `checkout currency ${checkout.currency} does not match session currency ${expectedCurrency}`;
+    }
+    return null;
+  }
+
+  /**
    * Asserts that `id` is a non-empty string and returns it trimmed.
    * Throws INVALID_DATA otherwise.
    */
@@ -361,6 +392,10 @@ class SumUpProviderService extends AbstractPaymentProvider {
           id: checkout.id,
           checkout_reference: checkoutReference,
           idempotency_key: context?.idempotency_key,
+          // Remembered so authorizePayment can verify the paid checkout is
+          // the one created for this session's amount.
+          amount,
+          currency,
         },
       };
     } catch (error: any) {
@@ -389,7 +424,23 @@ class SumUpProviderService extends AbstractPaymentProvider {
       const transaction = checkout.transactions?.[0];
 
       switch (sumupStatus) {
-        case "PAID":
+        case "PAID": {
+          // Never accept a paid checkout whose amount or currency differs
+          // from what this session asked for (e.g. a checkout created for an
+          // earlier, cheaper cart).
+          const mismatch = SumUpProviderService.amountMismatch(
+            checkout,
+            input.data,
+          );
+          if (mismatch) {
+            this.logger_.error(
+              `SumUp payment ${externalId} is PAID but ${mismatch} — refusing to authorize`,
+            );
+            return {
+              data: input.data as Record<string, unknown>,
+              status: PaymentSessionStatus.ERROR,
+            };
+          }
           // SumUp auto-captures: the funds are already taken by the time a
           // checkout is PAID. Report CAPTURED (not AUTHORIZED) so the order's
           // payment is marked captured immediately on the storefront path,
@@ -407,6 +458,7 @@ class SumUpProviderService extends AbstractPaymentProvider {
             } as Record<string, unknown>,
             status: PaymentSessionStatus.CAPTURED,
           };
+        }
 
         case "PENDING":
           this.debug_ &&
@@ -466,6 +518,17 @@ class SumUpProviderService extends AbstractPaymentProvider {
         throw new MedusaError(
           MedusaError.Types.PAYMENT_AUTHORIZATION_ERROR,
           `Cannot capture: SumUp checkout status is ${checkout.status}, not PAID.`,
+        );
+      }
+
+      const mismatch = SumUpProviderService.amountMismatch(
+        checkout,
+        input.data,
+      );
+      if (mismatch) {
+        throw new MedusaError(
+          MedusaError.Types.PAYMENT_AUTHORIZATION_ERROR,
+          `Cannot capture SumUp checkout ${externalId}: ${mismatch}.`,
         );
       }
 
@@ -805,6 +868,8 @@ class SumUpProviderService extends AbstractPaymentProvider {
           id: checkout.id,
           checkout_reference: checkoutReference,
           idempotency_key: input.context?.idempotency_key,
+          amount,
+          currency,
         },
       };
     } catch (error: any) {

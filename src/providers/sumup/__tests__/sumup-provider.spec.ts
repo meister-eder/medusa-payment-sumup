@@ -694,6 +694,50 @@ describe("SumUpProviderService", () => {
     });
   });
 
+  // ── Amount verification ──────────────────────────────────────────────────
+
+  describe("amount verification", () => {
+    it("stores amount and currency in the session data", async () => {
+      const { service, client } = createService();
+      client.createCheckout.mockResolvedValue(makePendingCheckout());
+      const result = await service.initiatePayment({
+        amount: 25,
+        currency_code: "eur",
+        data: { session_id: "session_123" },
+      } as any);
+      expect(result.data).toEqual(
+        expect.objectContaining({ amount: 25, currency: "EUR" }),
+      );
+    });
+
+    it.each([
+      ["amount", { amount: 30, currency: "EUR" }],
+      ["currency", { amount: 25, currency: "CHF" }],
+    ])("refuses a PAID checkout with a different %s", async (_, expected) => {
+      const { service, client } = createService();
+      client.getCheckout.mockResolvedValue(makePaidCheckout());
+      const data = { id: "chk_abc123", ...expected };
+
+      const result = await service.authorizePayment({ data } as any);
+      expect(result.status).toBe("error");
+      await expect(service.capturePayment({ data } as any)).rejects.toThrow(
+        "does not match",
+      );
+    });
+
+    it("accepts a matching checkout and sessions without a stored amount", async () => {
+      const { service, client } = createService();
+      client.getCheckout.mockResolvedValue(makePaidCheckout());
+      for (const data of [
+        { id: "chk_abc123", amount: "25.00", currency: "eur" },
+        { id: "chk_abc123" },
+      ]) {
+        const result = await service.authorizePayment({ data } as any);
+        expect(result.status).toBe("captured");
+      }
+    });
+  });
+
   // ── initiatePayment — input validation ────────────────────────────────────
 
   describe("initiatePayment – input validation", () => {

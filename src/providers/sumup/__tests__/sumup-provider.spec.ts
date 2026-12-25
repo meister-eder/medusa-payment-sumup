@@ -810,6 +810,37 @@ describe("SumUpProviderService", () => {
     ).rejects.toThrow("positive finite number");
   });
 
+  describe("fully refunded checkout", () => {
+    const setup = () => {
+      const { service, client } = createService();
+      const checkout = makePaidCheckout();
+      checkout.transactions![0].status = "REFUNDED";
+      client.getCheckout.mockResolvedValue(checkout);
+      return { service, client };
+    };
+    const data = { id: "chk_abc123", amount: 25, currency: "EUR" };
+
+    it("is never authorized again", async () => {
+      const result = await setup().service.authorizePayment({ data } as any);
+      expect(result.status).toBe("error");
+    });
+
+    it("lets Medusa replace the session", async () => {
+      const { service, client } = setup();
+      await expect(service.deletePayment({ data } as any)).resolves.toEqual({ data });
+      expect(client.deactivateCheckout).not.toHaveBeenCalled();
+    });
+
+    it("is not reported as a payment by the webhook", async () => {
+      const result = await setup().service.getWebhookActionAndData({
+        data: { id: "chk_abc123" },
+        rawData: Buffer.from(""),
+        headers: {},
+      });
+      expect(result.action).toBe("not_supported");
+    });
+  });
+
   it("ignores webhooks for unknown checkouts instead of throwing", async () => {
     const { service, client } = createService();
     client.getCheckout.mockRejectedValue(

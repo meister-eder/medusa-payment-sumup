@@ -305,6 +305,15 @@ class SumUpProviderService extends AbstractPaymentProvider {
     );
   }
 
+  /** The money of a PAID checkout has been returned completely. */
+  private static isRefunded(checkout: SumUpCheckout): boolean {
+    const transactions = checkout.transactions ?? [];
+    return (
+      transactions.some((t) => t.status === "REFUNDED") &&
+      !transactions.some((t) => t.status === "SUCCESSFUL")
+    );
+  }
+
   /**
    * Asserts that `id` is a non-empty string and returns it trimmed.
    * Throws INVALID_DATA otherwise.
@@ -460,10 +469,9 @@ class SumUpProviderService extends AbstractPaymentProvider {
           // Never accept a paid checkout whose amount or currency differs
           // from what this session asked for (e.g. a checkout created for an
           // earlier, cheaper cart).
-          const mismatch = SumUpProviderService.amountMismatch(
-            checkout,
-            input.data,
-          );
+          const mismatch = SumUpProviderService.isRefunded(checkout)
+            ? "has already been refunded"
+            : SumUpProviderService.amountMismatch(checkout, input.data);
           if (mismatch) {
             this.logger_.error(
               `SumUp payment ${externalId} is PAID but ${mismatch} — refusing to authorize`,
@@ -742,11 +750,23 @@ class SumUpProviderService extends AbstractPaymentProvider {
   }
 
   /**
-   * Deletes a payment session. Equivalent to cancellation for SumUp.
+   * Deletes a payment session. Equivalent to cancellation for SumUp, except
+   * that a fully refunded checkout may go: Medusa replaces the session after an
+   * automatic refund. If that failed, the cart would keep an "authorized"
+   * session whose money has already been returned.
    */
   async deletePayment(
     input: DeletePaymentInput,
   ): Promise<DeletePaymentOutput> {
+    const externalId = input.data?.id;
+    if (typeof externalId === "string" && externalId) {
+      const checkout = await this.client_
+        .getCheckout(externalId)
+        .catch(() => undefined);
+      if (checkout && SumUpProviderService.isRefunded(checkout)) {
+        return { data: input.data as Record<string, unknown> };
+      }
+    }
     return this.cancelPayment(input);
   }
 
@@ -963,6 +983,11 @@ class SumUpProviderService extends AbstractPaymentProvider {
 
       switch (checkout.status) {
         case "PAID":
+          // SumUp may notify again about a refunded checkout; processing it as
+          // a payment would capture and refund in circles.
+          if (SumUpProviderService.isRefunded(checkout)) {
+            return { action: PaymentActions.NOT_SUPPORTED, data: baseData };
+          }
           return {
             action: PaymentActions.SUCCESSFUL,
             data: baseData,

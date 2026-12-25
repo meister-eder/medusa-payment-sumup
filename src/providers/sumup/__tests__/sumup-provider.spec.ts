@@ -355,15 +355,48 @@ describe("SumUpProviderService", () => {
       expect(result.data).toEqual(expect.objectContaining({ id: "chk_abc123" }));
     });
 
-    it("should not throw if deactivation fails", async () => {
+    it("should throw when the status is unknown, so the session is kept", async () => {
       const { service, client } = createService();
-      client.getCheckout.mockRejectedValue(new Error("Network error"));
+      client.getCheckout.mockRejectedValue(
+        new SumUpClientError("down", "server", 503),
+      );
+      const data = { id: "chk_abc123" };
+      await expect(service.cancelPayment({ data } as any)).rejects.toThrow();
+      await expect(service.deletePayment({ data } as any)).rejects.toThrow();
+      expect(client.deactivateCheckout).not.toHaveBeenCalled();
+    });
 
-      const result = await service.cancelPayment({
-        data: { id: "chk_abc123" },
-      } as any);
+    it("should throw when the checkout is paid while it is being cancelled", async () => {
+      const { service, client } = createService();
+      client.getCheckout
+        .mockResolvedValueOnce(makePendingCheckout())
+        .mockResolvedValueOnce(makePaidCheckout());
+      client.deactivateCheckout.mockRejectedValue(
+        new SumUpClientError("processed", "conflict", 409),
+      );
+      await expect(
+        service.cancelPayment({ data: { id: "chk_abc123" } } as any),
+      ).rejects.toThrow("already PAID");
+    });
 
-      expect(result.data).toEqual(expect.objectContaining({ id: "chk_abc123" }));
+    it("should throw when a pending checkout can't be deactivated", async () => {
+      const { service, client } = createService();
+      client.getCheckout.mockResolvedValue(makePendingCheckout());
+      client.deactivateCheckout.mockRejectedValue(
+        new SumUpClientError("down", "server", 503),
+      );
+      await expect(
+        service.cancelPayment({ data: { id: "chk_abc123" } } as any),
+      ).rejects.toThrow();
+    });
+
+    it("should succeed when SumUp doesn't know the checkout", async () => {
+      const { service, client } = createService();
+      client.getCheckout.mockRejectedValue(
+        new SumUpClientError("nope", "not_found", 404),
+      );
+      const data = { id: "chk_abc123" };
+      await expect(service.cancelPayment({ data } as any)).resolves.toEqual({ data });
     });
 
     it("should skip deactivation if checkout is already expired", async () => {

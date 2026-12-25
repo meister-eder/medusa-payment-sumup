@@ -305,7 +305,10 @@ class SumUpProviderService extends AbstractPaymentProvider {
     );
   }
 
-  /** The money of a PAID checkout has been returned completely. */
+  /**
+   * The money of a PAID checkout has been returned. SumUp also reports partial
+   * refunds as REFUNDED; either way the checkout must not pay for an order again.
+   */
   private static isRefunded(checkout: SumUpCheckout): boolean {
     const transactions = checkout.transactions ?? [];
     return (
@@ -695,63 +698,73 @@ class SumUpProviderService extends AbstractPaymentProvider {
 
   /**
    * Cancels a pending SumUp checkout by deactivating it.
+   *
+   * Succeeds only when no money can be attached to the checkout any more.
+   * Medusa forgets the session afterwards, so a payment that is overlooked here
+   * would end up without an order, refund or trace.
    */
   async cancelPayment(
     input: CancelPaymentInput,
   ): Promise<CancelPaymentOutput> {
-    const externalId = input.data?.id as string;
+    const ctx = "cancelPayment";
+    const externalId = input.data?.id as string | undefined;
+    const done = { data: input.data as Record<string, unknown> };
+    if (!externalId) return done;
+
+    const checkout = await this.findCheckout(externalId, ctx);
+    if (!checkout || checkout.status === "EXPIRED") return done;
+    this.assertNotPaid(checkout);
 
     try {
-      if (externalId) {
-        const checkout = await this.client_.getCheckout(externalId);
-
-        if (checkout.status === "EXPIRED") {
-          this.debug_ &&
-            this.logger_.info(
-              `SumUp checkout ${externalId} is already expired, no need to cancel`,
-            );
-          return { data: input.data as Record<string, unknown> };
-        }
-
-        if (checkout.status === "PAID") {
-          // A PAID checkout has already captured funds and cannot be
-          // deactivated — cancelling it would misrepresent a completed
-          // payment. Surface this clearly; the correct remedy is a refund.
-          this.logger_.warn(
-            `SumUp checkout ${externalId} is already PAID and cannot be cancelled. ` +
-              "Issue a refund instead if the order is being voided.",
-          );
-          throw new MedusaError(
-            MedusaError.Types.NOT_ALLOWED,
-            `Cannot cancel SumUp checkout ${externalId}: it is already PAID. Refund it instead.`,
-          );
-        }
-
-        await this.client_.deactivateCheckout(externalId);
-      }
-
-      this.debug_ &&
-        this.logger_.info(`SumUp payment ${externalId} cancelled`);
-
-      return {
-        data: input.data as Record<string, unknown>,
-      };
+      await this.client_.deactivateCheckout(externalId);
     } catch (error: any) {
-      // Deliberate business-rule errors (e.g. "already PAID") must propagate —
-      // only transient/deactivation failures are swallowed as best-effort.
-      if (error instanceof MedusaError) {
-        throw error;
-      }
+      // Paid in the meantime, or already in a final state. Only a checkout
+      // that is known to be closed may be forgotten.
       this.logger_.warn(
-        `Could not cancel SumUp checkout ${externalId}: ${error.message}`,
+        `Could not deactivate SumUp checkout ${externalId}: ${error.message}`,
       );
-      return { data: input.data as Record<string, unknown> };
+      const latest = await this.findCheckout(externalId, ctx);
+      if (latest) this.assertNotPaid(latest);
+      if (latest?.status === "PENDING") this.rethrowAsMedusaError(error, ctx);
     }
+
+    this.debug_ && this.logger_.info(`SumUp payment ${externalId} cancelled`);
+    return done;
+  }
+
+  /** The checkout, or undefined when SumUp doesn't know it. Throws otherwise. */
+  private async findCheckout(
+    id: string,
+    ctx: string,
+  ): Promise<SumUpCheckout | undefined> {
+    try {
+      return await this.client_.getCheckout(id);
+    } catch (error: any) {
+      if (error instanceof SumUpClientError && error.type === "not_found") {
+        return undefined;
+      }
+      this.logger_.error(`Error in ${ctx} for ${id}: ${error.message}`);
+      this.rethrowAsMedusaError(error, ctx);
+    }
+  }
+
+  private assertNotPaid(checkout: SumUpCheckout): void {
+    if (checkout.status !== "PAID") return;
+    // The funds are captured: cancelling would misrepresent a completed
+    // payment. The correct remedy is a refund.
+    this.logger_.warn(
+      `SumUp checkout ${checkout.id} is already PAID and cannot be cancelled. ` +
+        "Issue a refund instead if the order is being voided.",
+    );
+    throw new MedusaError(
+      MedusaError.Types.NOT_ALLOWED,
+      `Cannot cancel SumUp checkout ${checkout.id}: it is already PAID. Refund it instead.`,
+    );
   }
 
   /**
    * Deletes a payment session. Equivalent to cancellation for SumUp, except
-   * that a fully refunded checkout may go: Medusa replaces the session after an
+   * that a refunded checkout may go: Medusa replaces the session after an
    * automatic refund. If that failed, the cart would keep an "authorized"
    * session whose money has already been returned.
    */
@@ -760,9 +773,7 @@ class SumUpProviderService extends AbstractPaymentProvider {
   ): Promise<DeletePaymentOutput> {
     const externalId = input.data?.id;
     if (typeof externalId === "string" && externalId) {
-      const checkout = await this.client_
-        .getCheckout(externalId)
-        .catch(() => undefined);
+      const checkout = await this.findCheckout(externalId, "deletePayment");
       if (checkout && SumUpProviderService.isRefunded(checkout)) {
         return { data: input.data as Record<string, unknown> };
       }

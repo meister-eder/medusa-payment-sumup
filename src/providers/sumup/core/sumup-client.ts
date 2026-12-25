@@ -9,6 +9,8 @@ import { SumUpClientError } from "../types";
 const SUMUP_API_BASE = "https://api.sumup.com";
 const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_RETRIES = 3;
+// Calls run inside customer requests and Medusa's cart lock, so never wait long.
+const MAX_BACKOFF_MS = 10_000;
 
 // Use zero-delay backoff in tests so the suite stays fast.
 const BASE_BACKOFF_MS = process.env.NODE_ENV === "test" ? 0 : 300;
@@ -78,11 +80,11 @@ function sleep(ms: number): Promise<void> {
  */
 function backoffMs(attempt: number, retryAfterSec?: number): number {
   if (retryAfterSec !== undefined && !Number.isNaN(retryAfterSec)) {
-    return Math.min(retryAfterSec * 1_000, 60_000);
+    return Math.min(retryAfterSec * 1_000, MAX_BACKOFF_MS);
   }
   const base = BASE_BACKOFF_MS * 2 ** attempt;
   const jitter = Math.random() * base * 0.3;
-  return Math.min(base + jitter, 10_000);
+  return Math.min(base + jitter, MAX_BACKOFF_MS);
 }
 
 export class SumUpClient {

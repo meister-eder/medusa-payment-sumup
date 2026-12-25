@@ -36,6 +36,7 @@ import type {
   SumUpCheckout,
   SumUpCheckoutStatus,
   SumUpProviderOptions,
+  SumUpTransaction,
 } from "../types";
 
 type InjectedDependencies = {
@@ -274,6 +275,23 @@ class SumUpProviderService extends AbstractPaymentProvider {
   }
 
   /**
+   * The transaction that carries the money. `transactions` lists every payment
+   * attempt, so after a declined card and a successful retry the first entry is
+   * the failed one; refunding that would be rejected by SumUp.
+   */
+  private static paidTransaction(
+    checkout: Pick<SumUpCheckout, "transactions" | "transaction_id"> | undefined,
+  ): SumUpTransaction | undefined {
+    const transactions = checkout?.transactions ?? [];
+    return (
+      transactions.find((t) => t.status === "SUCCESSFUL") ??
+      transactions.find((t) => t.id === checkout?.transaction_id) ??
+      // Already (partially) refunded, or a status SumUp adds later.
+      transactions.find((t) => t.status !== "FAILED" && t.status !== "CANCELLED")
+    );
+  }
+
+  /**
    * Asserts that `id` is a non-empty string and returns it trimmed.
    * Throws INVALID_DATA otherwise.
    */
@@ -421,7 +439,7 @@ class SumUpProviderService extends AbstractPaymentProvider {
     try {
       const checkout = await this.client_.getCheckout(externalId);
       const sumupStatus = checkout.status as SumUpCheckoutStatus;
-      const transaction = checkout.transactions?.[0];
+      const transaction = SumUpProviderService.paidTransaction(checkout);
 
       switch (sumupStatus) {
         case "PAID": {
@@ -532,19 +550,17 @@ class SumUpProviderService extends AbstractPaymentProvider {
         );
       }
 
-      const transactions = checkout.transactions ?? [];
+      const transaction = SumUpProviderService.paidTransaction(checkout);
 
-      if (transactions.length === 0) {
-        // PAID but no transactions array — log a warning and proceed;
+      if (!transaction) {
+        // PAID but no usable transaction — log a warning and proceed;
         // SumUp sometimes omits this on freshly completed checkouts.
         this.logger_.warn(
-          `SumUp checkout ${externalId} is PAID but has no transactions array. ` +
+          `SumUp checkout ${externalId} is PAID but has no successful transaction. ` +
             "transaction_id will not be available.",
         );
         return { data: { ...input.data } as Record<string, unknown> };
       }
-
-      const transaction = transactions[0];
 
       this.debug_ &&
         this.logger_.info(`SumUp payment ${externalId} capture confirmed`);
@@ -602,9 +618,11 @@ class SumUpProviderService extends AbstractPaymentProvider {
           );
         }
 
-        const txn = checkout?.transactions?.[0];
+        const txn = SumUpProviderService.paidTransaction(checkout);
         if (txn) {
-          transactionId = transactionId ?? txn.id;
+          // The checkout is authoritative: session data written before 0.2.2
+          // may hold the ID of a declined attempt.
+          transactionId = txn.id;
           if (typeof txn.amount === "number") capturedAmount = txn.amount;
         } else if (!transactionId) {
           throw new MedusaError(
@@ -904,7 +922,7 @@ class SumUpProviderService extends AbstractPaymentProvider {
       const checkout = await this.client_.getCheckout(checkoutId);
 
       const session_id = checkout.checkout_reference;
-      const transaction = checkout.transactions?.[0];
+      const transaction = SumUpProviderService.paidTransaction(checkout);
 
       // Guard the amount: BigNumber(undefined/NaN) would throw and abort the
       // whole webhook. Fall back to the transaction amount, then to 0.
@@ -960,6 +978,14 @@ class SumUpProviderService extends AbstractPaymentProvider {
           };
       }
     } catch (error: any) {
+      // The webhook is public and unsigned: an ID SumUp doesn't know for this
+      // merchant is not ours. Throwing would make Medusa retry it.
+      if (error instanceof SumUpClientError && error.type === "not_found") {
+        this.logger_.warn(
+          "SumUp webhook: ignoring a checkout ID that does not exist for this merchant.",
+        );
+        return { action: PaymentActions.NOT_SUPPORTED };
+      }
       this.logger_.error(
         `Error in ${ctx} for checkout ${checkoutId}: ${error.message}`,
       );

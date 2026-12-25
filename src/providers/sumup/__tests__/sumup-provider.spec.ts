@@ -738,6 +738,73 @@ describe("SumUpProviderService", () => {
     });
   });
 
+  // ── Declined attempt followed by a successful one ────────────────────────
+
+  describe("several payment attempts on one checkout", () => {
+    const attempts = () =>
+      makePaidCheckout({
+        transactions: [
+          {
+            id: "txn_declined",
+            transaction_code: "TC_DECLINED",
+            amount: 25,
+            currency: "EUR",
+            status: "FAILED",
+          },
+          {
+            id: "txn_paid",
+            transaction_code: "TC_PAID",
+            amount: 25,
+            currency: "EUR",
+            status: "SUCCESSFUL",
+          },
+        ],
+      });
+
+    it("records the successful transaction, not the first", async () => {
+      const { service, client } = createService();
+      client.getCheckout.mockResolvedValue(attempts());
+      const input = { data: { id: "chk_abc123" } } as any;
+      const webhook = await service.getWebhookActionAndData({
+        data: { id: "chk_abc123" },
+        rawData: Buffer.from(""),
+        headers: {},
+      });
+      for (const { data } of [
+        await service.authorizePayment(input),
+        await service.capturePayment(input),
+        webhook,
+      ]) {
+        expect(data).toEqual(
+          expect.objectContaining({ transaction_id: "txn_paid" }),
+        );
+      }
+    });
+
+    it("refunds the successful one even if the session stored the declined one", async () => {
+      const { service, client } = createService();
+      client.getCheckout.mockResolvedValue(attempts());
+      await service.refundPayment({
+        amount: 10,
+        data: { id: "chk_abc123", transaction_id: "txn_declined" },
+      } as any);
+      expect(client.refundTransaction).toHaveBeenCalledWith("txn_paid", 10);
+    });
+  });
+
+  it("ignores webhooks for unknown checkouts instead of throwing", async () => {
+    const { service, client } = createService();
+    client.getCheckout.mockRejectedValue(
+      new SumUpClientError("nope", "not_found", 404),
+    );
+    const result = await service.getWebhookActionAndData({
+      data: { id: "made-up" },
+      rawData: Buffer.from(""),
+      headers: {},
+    });
+    expect(result.action).toBe("not_supported");
+  });
+
   // ── initiatePayment — input validation ────────────────────────────────────
 
   describe("initiatePayment – input validation", () => {
@@ -893,7 +960,7 @@ describe("SumUpProviderService", () => {
 
       expect(result.data).not.toHaveProperty("transaction_id");
       expect(mockLogger.warn).toHaveBeenCalledWith(
-        expect.stringContaining("no transactions array"),
+        expect.stringContaining("no successful transaction"),
       );
     });
   });

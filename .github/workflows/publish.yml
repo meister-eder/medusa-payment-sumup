@@ -1,0 +1,31 @@
+name: Publish to npm
+
+# Uses npm trusted publishing: npm trusts this workflow file, no token needed.
+# Release: bump the version in package.json, merge, push the tag v<version>.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Tag matches the version in package.json
+        run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+      - run: bun install --frozen-lockfile
+      - run: npx tsc --noEmit
+      - run: npm test
+      # prepublishOnly builds; the committed build must match, see ci.yml
+      - run: npm publish

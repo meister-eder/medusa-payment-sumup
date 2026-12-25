@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import SumUpProviderService from "../core/sumup-provider";
+import { BigNumber } from "@medusajs/framework/utils";
 import { SumUpClientError } from "../types";
 import type { SumUpCheckout } from "../types";
 
@@ -354,15 +355,48 @@ describe("SumUpProviderService", () => {
       expect(result.data).toEqual(expect.objectContaining({ id: "chk_abc123" }));
     });
 
-    it("should not throw if deactivation fails", async () => {
+    it("should throw when the status is unknown, so the session is kept", async () => {
       const { service, client } = createService();
-      client.getCheckout.mockRejectedValue(new Error("Network error"));
+      client.getCheckout.mockRejectedValue(
+        new SumUpClientError("down", "server", 503),
+      );
+      const data = { id: "chk_abc123" };
+      await expect(service.cancelPayment({ data } as any)).rejects.toThrow();
+      await expect(service.deletePayment({ data } as any)).rejects.toThrow();
+      expect(client.deactivateCheckout).not.toHaveBeenCalled();
+    });
 
-      const result = await service.cancelPayment({
-        data: { id: "chk_abc123" },
-      } as any);
+    it("should throw when the checkout is paid while it is being cancelled", async () => {
+      const { service, client } = createService();
+      client.getCheckout
+        .mockResolvedValueOnce(makePendingCheckout())
+        .mockResolvedValueOnce(makePaidCheckout());
+      client.deactivateCheckout.mockRejectedValue(
+        new SumUpClientError("processed", "conflict", 409),
+      );
+      await expect(
+        service.cancelPayment({ data: { id: "chk_abc123" } } as any),
+      ).rejects.toThrow("already PAID");
+    });
 
-      expect(result.data).toEqual(expect.objectContaining({ id: "chk_abc123" }));
+    it("should throw when a pending checkout can't be deactivated", async () => {
+      const { service, client } = createService();
+      client.getCheckout.mockResolvedValue(makePendingCheckout());
+      client.deactivateCheckout.mockRejectedValue(
+        new SumUpClientError("down", "server", 503),
+      );
+      await expect(
+        service.cancelPayment({ data: { id: "chk_abc123" } } as any),
+      ).rejects.toThrow();
+    });
+
+    it("should succeed when SumUp doesn't know the checkout", async () => {
+      const { service, client } = createService();
+      client.getCheckout.mockRejectedValue(
+        new SumUpClientError("nope", "not_found", 404),
+      );
+      const data = { id: "chk_abc123" };
+      await expect(service.cancelPayment({ data } as any)).resolves.toEqual({ data });
     });
 
     it("should skip deactivation if checkout is already expired", async () => {
@@ -694,6 +728,165 @@ describe("SumUpProviderService", () => {
     });
   });
 
+  // ── Amount verification ──────────────────────────────────────────────────
+
+  describe("amount verification", () => {
+    it("stores amount and currency in the session data", async () => {
+      const { service, client } = createService();
+      client.createCheckout.mockResolvedValue(makePendingCheckout());
+      const result = await service.initiatePayment({
+        amount: 25,
+        currency_code: "eur",
+        data: { session_id: "session_123" },
+      } as any);
+      expect(result.data).toEqual(
+        expect.objectContaining({ amount: 25, currency: "EUR" }),
+      );
+    });
+
+    it.each([
+      ["amount", { amount: 30, currency: "EUR" }],
+      ["currency", { amount: 25, currency: "CHF" }],
+    ])("refuses a PAID checkout with a different %s", async (_, expected) => {
+      const { service, client } = createService();
+      client.getCheckout.mockResolvedValue(makePaidCheckout());
+      const data = { id: "chk_abc123", ...expected };
+
+      const result = await service.authorizePayment({ data } as any);
+      expect(result.status).toBe("error");
+      await expect(service.capturePayment({ data } as any)).rejects.toThrow(
+        "does not match",
+      );
+    });
+
+    it("accepts a matching checkout and sessions without a stored amount", async () => {
+      const { service, client } = createService();
+      client.getCheckout.mockResolvedValue(makePaidCheckout());
+      for (const data of [
+        { id: "chk_abc123", amount: "25.00", currency: "eur" },
+        { id: "chk_abc123" },
+      ]) {
+        const result = await service.authorizePayment({ data } as any);
+        expect(result.status).toBe("captured");
+      }
+    });
+  });
+
+  // ── Declined attempt followed by a successful one ────────────────────────
+
+  describe("several payment attempts on one checkout", () => {
+    const attempts = () =>
+      makePaidCheckout({
+        transactions: [
+          {
+            id: "txn_declined",
+            transaction_code: "TC_DECLINED",
+            amount: 25,
+            currency: "EUR",
+            status: "FAILED",
+          },
+          {
+            id: "txn_paid",
+            transaction_code: "TC_PAID",
+            amount: 25,
+            currency: "EUR",
+            status: "SUCCESSFUL",
+          },
+        ],
+      });
+
+    it("records the successful transaction, not the first", async () => {
+      const { service, client } = createService();
+      client.getCheckout.mockResolvedValue(attempts());
+      const input = { data: { id: "chk_abc123" } } as any;
+      const webhook = await service.getWebhookActionAndData({
+        data: { id: "chk_abc123" },
+        rawData: Buffer.from(""),
+        headers: {},
+      });
+      for (const { data } of [
+        await service.authorizePayment(input),
+        await service.capturePayment(input),
+        webhook,
+      ]) {
+        expect(data).toEqual(
+          expect.objectContaining({ transaction_id: "txn_paid" }),
+        );
+      }
+    });
+
+    it("refunds the successful one even if the session stored the declined one", async () => {
+      const { service, client } = createService();
+      client.getCheckout.mockResolvedValue(attempts());
+      await service.refundPayment({
+        amount: 10,
+        data: { id: "chk_abc123", transaction_id: "txn_declined" },
+      } as any);
+      expect(client.refundTransaction).toHaveBeenCalledWith("txn_paid", 10);
+    });
+  });
+
+  it.each([
+    ["raw value", { value: "24.95", precision: 20 }],
+    ["BigNumber", new BigNumber("24.95")],
+  ])("refunds amounts passed as %s (Medusa's automatic refund)", async (_, amount) => {
+    const { service, client } = createService();
+    client.getCheckout.mockResolvedValue(makePaidCheckout());
+    await service.refundPayment({ amount, data: { id: "chk_abc123" } } as any);
+    expect(client.refundTransaction).toHaveBeenCalledWith("txn_001", 24.95);
+  });
+
+  it("still rejects objects that are no amount", async () => {
+    const { service } = createService();
+    await expect(
+      service.refundPayment({ amount: {}, data: { id: "chk_abc123" } } as any),
+    ).rejects.toThrow("positive finite number");
+  });
+
+  describe("fully refunded checkout", () => {
+    const setup = () => {
+      const { service, client } = createService();
+      const checkout = makePaidCheckout();
+      checkout.transactions![0].status = "REFUNDED";
+      client.getCheckout.mockResolvedValue(checkout);
+      return { service, client };
+    };
+    const data = { id: "chk_abc123", amount: 25, currency: "EUR" };
+
+    it("is never authorized again", async () => {
+      const result = await setup().service.authorizePayment({ data } as any);
+      expect(result.status).toBe("error");
+    });
+
+    it("lets Medusa replace the session", async () => {
+      const { service, client } = setup();
+      await expect(service.deletePayment({ data } as any)).resolves.toEqual({ data });
+      expect(client.deactivateCheckout).not.toHaveBeenCalled();
+    });
+
+    it("is not reported as a payment by the webhook", async () => {
+      const result = await setup().service.getWebhookActionAndData({
+        data: { id: "chk_abc123" },
+        rawData: Buffer.from(""),
+        headers: {},
+      });
+      expect(result.action).toBe("not_supported");
+    });
+  });
+
+  it("ignores webhooks for unknown checkouts instead of throwing", async () => {
+    const { service, client } = createService();
+    client.getCheckout.mockRejectedValue(
+      new SumUpClientError("nope", "not_found", 404),
+    );
+    const result = await service.getWebhookActionAndData({
+      data: { id: "made-up" },
+      rawData: Buffer.from(""),
+      headers: {},
+    });
+    expect(result.action).toBe("not_supported");
+  });
+
   // ── initiatePayment — input validation ────────────────────────────────────
 
   describe("initiatePayment – input validation", () => {
@@ -849,7 +1042,7 @@ describe("SumUpProviderService", () => {
 
       expect(result.data).not.toHaveProperty("transaction_id");
       expect(mockLogger.warn).toHaveBeenCalledWith(
-        expect.stringContaining("no transactions array"),
+        expect.stringContaining("no successful transaction"),
       );
     });
   });

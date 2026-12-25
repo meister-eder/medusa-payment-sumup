@@ -1,4 +1,5 @@
 import {
+  BigNumberInput,
   Logger,
   ProviderWebhookPayload,
   WebhookActionResult,
@@ -32,7 +33,12 @@ import {
 } from "@medusajs/types";
 import { SumUpClient } from "./sumup-client";
 import { SumUpClientError } from "../types";
-import type { SumUpCheckoutStatus, SumUpProviderOptions } from "../types";
+import type {
+  SumUpCheckout,
+  SumUpCheckoutStatus,
+  SumUpProviderOptions,
+  SumUpTransaction,
+} from "../types";
 
 type InjectedDependencies = {
   logger: Logger;
@@ -212,8 +218,13 @@ class SumUpProviderService extends AbstractPaymentProvider {
   private static assertAmount(amount: unknown, ctx: string): number {
     // Use Number() (not parseFloat) so partially-numeric junk like "12abc"
     // is rejected instead of silently becoming 12.
+    // Medusa also passes BigNumber instances and raw `{ value, precision }`
+    // objects, e.g. when it refunds automatically because the cart could not
+    // be completed after the payment.
     const n =
-      typeof amount === "number" ? amount : Number(String(amount).trim());
+      typeof amount === "object" && amount !== null
+        ? SumUpProviderService.bigNumberToNumber(amount)
+        : Number(String(amount).trim());
     if (!Number.isFinite(n) || n <= 0) {
       throw new MedusaError(
         MedusaError.Types.INVALID_DATA,
@@ -224,6 +235,14 @@ class SumUpProviderService extends AbstractPaymentProvider {
     // is never sent to SumUp or used as a refund cap. SumUp's supported
     // currencies are all 2-decimal.
     return Math.round((n + Number.EPSILON) * 100) / 100;
+  }
+
+  private static bigNumberToNumber(value: object): number {
+    try {
+      return new BigNumber(value as BigNumberInput).numeric;
+    } catch {
+      return Number.NaN;
+    }
   }
 
   /**
@@ -240,6 +259,62 @@ class SumUpProviderService extends AbstractPaymentProvider {
       );
     }
     return upper;
+  }
+
+  /**
+   * Compares a SumUp checkout with the amount/currency stored in the session
+   * data at initiate/update time. Returns a description of the mismatch, or
+   * null when they match. Sessions created before 0.2.1 carry no amount and
+   * are not checked.
+   */
+  private static amountMismatch(
+    checkout: Pick<SumUpCheckout, "amount" | "currency">,
+    data: Record<string, unknown> | undefined,
+  ): string | null {
+    const expectedAmount = data?.amount;
+    const expectedCurrency = data?.currency;
+    if (expectedAmount === undefined || expectedAmount === null) return null;
+    const expected = Math.round(Number(expectedAmount) * 100);
+    const paid = Math.round(Number(checkout.amount) * 100);
+    if (!Number.isFinite(expected) || expected !== paid) {
+      return `checkout amount ${checkout.amount} does not match session amount ${expectedAmount}`;
+    }
+    if (
+      typeof expectedCurrency === "string" &&
+      expectedCurrency.toUpperCase() !== String(checkout.currency).toUpperCase()
+    ) {
+      return `checkout currency ${checkout.currency} does not match session currency ${expectedCurrency}`;
+    }
+    return null;
+  }
+
+  /**
+   * The transaction that carries the money. `transactions` lists every payment
+   * attempt, so after a declined card and a successful retry the first entry is
+   * the failed one; refunding that would be rejected by SumUp.
+   */
+  private static paidTransaction(
+    checkout: Pick<SumUpCheckout, "transactions" | "transaction_id"> | undefined,
+  ): SumUpTransaction | undefined {
+    const transactions = checkout?.transactions ?? [];
+    return (
+      transactions.find((t) => t.status === "SUCCESSFUL") ??
+      transactions.find((t) => t.id === checkout?.transaction_id) ??
+      // Already (partially) refunded, or a status SumUp adds later.
+      transactions.find((t) => t.status !== "FAILED" && t.status !== "CANCELLED")
+    );
+  }
+
+  /**
+   * The money of a PAID checkout has been returned. SumUp also reports partial
+   * refunds as REFUNDED; either way the checkout must not pay for an order again.
+   */
+  private static isRefunded(checkout: SumUpCheckout): boolean {
+    const transactions = checkout.transactions ?? [];
+    return (
+      transactions.some((t) => t.status === "REFUNDED") &&
+      !transactions.some((t) => t.status === "SUCCESSFUL")
+    );
   }
 
   /**
@@ -361,6 +436,10 @@ class SumUpProviderService extends AbstractPaymentProvider {
           id: checkout.id,
           checkout_reference: checkoutReference,
           idempotency_key: context?.idempotency_key,
+          // Remembered so authorizePayment can verify the paid checkout is
+          // the one created for this session's amount.
+          amount,
+          currency,
         },
       };
     } catch (error: any) {
@@ -386,10 +465,25 @@ class SumUpProviderService extends AbstractPaymentProvider {
     try {
       const checkout = await this.client_.getCheckout(externalId);
       const sumupStatus = checkout.status as SumUpCheckoutStatus;
-      const transaction = checkout.transactions?.[0];
+      const transaction = SumUpProviderService.paidTransaction(checkout);
 
       switch (sumupStatus) {
-        case "PAID":
+        case "PAID": {
+          // Never accept a paid checkout whose amount or currency differs
+          // from what this session asked for (e.g. a checkout created for an
+          // earlier, cheaper cart).
+          const mismatch = SumUpProviderService.isRefunded(checkout)
+            ? "has already been refunded"
+            : SumUpProviderService.amountMismatch(checkout, input.data);
+          if (mismatch) {
+            this.logger_.error(
+              `SumUp payment ${externalId} is PAID but ${mismatch} — refusing to authorize`,
+            );
+            return {
+              data: input.data as Record<string, unknown>,
+              status: PaymentSessionStatus.ERROR,
+            };
+          }
           // SumUp auto-captures: the funds are already taken by the time a
           // checkout is PAID. Report CAPTURED (not AUTHORIZED) so the order's
           // payment is marked captured immediately on the storefront path,
@@ -407,6 +501,7 @@ class SumUpProviderService extends AbstractPaymentProvider {
             } as Record<string, unknown>,
             status: PaymentSessionStatus.CAPTURED,
           };
+        }
 
         case "PENDING":
           this.debug_ &&
@@ -469,19 +564,28 @@ class SumUpProviderService extends AbstractPaymentProvider {
         );
       }
 
-      const transactions = checkout.transactions ?? [];
+      const mismatch = SumUpProviderService.amountMismatch(
+        checkout,
+        input.data,
+      );
+      if (mismatch) {
+        throw new MedusaError(
+          MedusaError.Types.PAYMENT_AUTHORIZATION_ERROR,
+          `Cannot capture SumUp checkout ${externalId}: ${mismatch}.`,
+        );
+      }
 
-      if (transactions.length === 0) {
-        // PAID but no transactions array — log a warning and proceed;
+      const transaction = SumUpProviderService.paidTransaction(checkout);
+
+      if (!transaction) {
+        // PAID but no usable transaction — log a warning and proceed;
         // SumUp sometimes omits this on freshly completed checkouts.
         this.logger_.warn(
-          `SumUp checkout ${externalId} is PAID but has no transactions array. ` +
+          `SumUp checkout ${externalId} is PAID but has no successful transaction. ` +
             "transaction_id will not be available.",
         );
         return { data: { ...input.data } as Record<string, unknown> };
       }
-
-      const transaction = transactions[0];
 
       this.debug_ &&
         this.logger_.info(`SumUp payment ${externalId} capture confirmed`);
@@ -539,9 +643,11 @@ class SumUpProviderService extends AbstractPaymentProvider {
           );
         }
 
-        const txn = checkout?.transactions?.[0];
+        const txn = SumUpProviderService.paidTransaction(checkout);
         if (txn) {
-          transactionId = transactionId ?? txn.id;
+          // The checkout is authoritative: session data written before 0.2.2
+          // may hold the ID of a declined attempt.
+          transactionId = txn.id;
           if (typeof txn.amount === "number") capturedAmount = txn.amount;
         } else if (!transactionId) {
           throw new MedusaError(
@@ -592,66 +698,86 @@ class SumUpProviderService extends AbstractPaymentProvider {
 
   /**
    * Cancels a pending SumUp checkout by deactivating it.
+   *
+   * Succeeds only when no money can be attached to the checkout any more.
+   * Medusa forgets the session afterwards, so a payment that is overlooked here
+   * would end up without an order, refund or trace.
    */
   async cancelPayment(
     input: CancelPaymentInput,
   ): Promise<CancelPaymentOutput> {
-    const externalId = input.data?.id as string;
+    const ctx = "cancelPayment";
+    const externalId = input.data?.id as string | undefined;
+    const done = { data: input.data as Record<string, unknown> };
+    if (!externalId) return done;
+
+    const checkout = await this.findCheckout(externalId, ctx);
+    if (!checkout || checkout.status === "EXPIRED") return done;
+    this.assertNotPaid(checkout);
 
     try {
-      if (externalId) {
-        const checkout = await this.client_.getCheckout(externalId);
-
-        if (checkout.status === "EXPIRED") {
-          this.debug_ &&
-            this.logger_.info(
-              `SumUp checkout ${externalId} is already expired, no need to cancel`,
-            );
-          return { data: input.data as Record<string, unknown> };
-        }
-
-        if (checkout.status === "PAID") {
-          // A PAID checkout has already captured funds and cannot be
-          // deactivated — cancelling it would misrepresent a completed
-          // payment. Surface this clearly; the correct remedy is a refund.
-          this.logger_.warn(
-            `SumUp checkout ${externalId} is already PAID and cannot be cancelled. ` +
-              "Issue a refund instead if the order is being voided.",
-          );
-          throw new MedusaError(
-            MedusaError.Types.NOT_ALLOWED,
-            `Cannot cancel SumUp checkout ${externalId}: it is already PAID. Refund it instead.`,
-          );
-        }
-
-        await this.client_.deactivateCheckout(externalId);
-      }
-
-      this.debug_ &&
-        this.logger_.info(`SumUp payment ${externalId} cancelled`);
-
-      return {
-        data: input.data as Record<string, unknown>,
-      };
+      await this.client_.deactivateCheckout(externalId);
     } catch (error: any) {
-      // Deliberate business-rule errors (e.g. "already PAID") must propagate —
-      // only transient/deactivation failures are swallowed as best-effort.
-      if (error instanceof MedusaError) {
-        throw error;
-      }
+      // Paid in the meantime, or already in a final state. Only a checkout
+      // that is known to be closed may be forgotten.
       this.logger_.warn(
-        `Could not cancel SumUp checkout ${externalId}: ${error.message}`,
+        `Could not deactivate SumUp checkout ${externalId}: ${error.message}`,
       );
-      return { data: input.data as Record<string, unknown> };
+      const latest = await this.findCheckout(externalId, ctx);
+      if (latest) this.assertNotPaid(latest);
+      if (latest?.status === "PENDING") this.rethrowAsMedusaError(error, ctx);
+    }
+
+    this.debug_ && this.logger_.info(`SumUp payment ${externalId} cancelled`);
+    return done;
+  }
+
+  /** The checkout, or undefined when SumUp doesn't know it. Throws otherwise. */
+  private async findCheckout(
+    id: string,
+    ctx: string,
+  ): Promise<SumUpCheckout | undefined> {
+    try {
+      return await this.client_.getCheckout(id);
+    } catch (error: any) {
+      if (error instanceof SumUpClientError && error.type === "not_found") {
+        return undefined;
+      }
+      this.logger_.error(`Error in ${ctx} for ${id}: ${error.message}`);
+      this.rethrowAsMedusaError(error, ctx);
     }
   }
 
+  private assertNotPaid(checkout: SumUpCheckout): void {
+    if (checkout.status !== "PAID") return;
+    // The funds are captured: cancelling would misrepresent a completed
+    // payment. The correct remedy is a refund.
+    this.logger_.warn(
+      `SumUp checkout ${checkout.id} is already PAID and cannot be cancelled. ` +
+        "Issue a refund instead if the order is being voided.",
+    );
+    throw new MedusaError(
+      MedusaError.Types.NOT_ALLOWED,
+      `Cannot cancel SumUp checkout ${checkout.id}: it is already PAID. Refund it instead.`,
+    );
+  }
+
   /**
-   * Deletes a payment session. Equivalent to cancellation for SumUp.
+   * Deletes a payment session. Equivalent to cancellation for SumUp, except
+   * that a refunded checkout may go: Medusa replaces the session after an
+   * automatic refund. If that failed, the cart would keep an "authorized"
+   * session whose money has already been returned.
    */
   async deletePayment(
     input: DeletePaymentInput,
   ): Promise<DeletePaymentOutput> {
+    const externalId = input.data?.id;
+    if (typeof externalId === "string" && externalId) {
+      const checkout = await this.findCheckout(externalId, "deletePayment");
+      if (checkout && SumUpProviderService.isRefunded(checkout)) {
+        return { data: input.data as Record<string, unknown> };
+      }
+    }
     return this.cancelPayment(input);
   }
 
@@ -805,6 +931,8 @@ class SumUpProviderService extends AbstractPaymentProvider {
           id: checkout.id,
           checkout_reference: checkoutReference,
           idempotency_key: input.context?.idempotency_key,
+          amount,
+          currency,
         },
       };
     } catch (error: any) {
@@ -839,7 +967,7 @@ class SumUpProviderService extends AbstractPaymentProvider {
       const checkout = await this.client_.getCheckout(checkoutId);
 
       const session_id = checkout.checkout_reference;
-      const transaction = checkout.transactions?.[0];
+      const transaction = SumUpProviderService.paidTransaction(checkout);
 
       // Guard the amount: BigNumber(undefined/NaN) would throw and abort the
       // whole webhook. Fall back to the transaction amount, then to 0.
@@ -866,6 +994,11 @@ class SumUpProviderService extends AbstractPaymentProvider {
 
       switch (checkout.status) {
         case "PAID":
+          // SumUp may notify again about a refunded checkout; processing it as
+          // a payment would capture and refund in circles.
+          if (SumUpProviderService.isRefunded(checkout)) {
+            return { action: PaymentActions.NOT_SUPPORTED, data: baseData };
+          }
           return {
             action: PaymentActions.SUCCESSFUL,
             data: baseData,
@@ -895,6 +1028,14 @@ class SumUpProviderService extends AbstractPaymentProvider {
           };
       }
     } catch (error: any) {
+      // The webhook is public and unsigned: an ID SumUp doesn't know for this
+      // merchant is not ours. Throwing would make Medusa retry it.
+      if (error instanceof SumUpClientError && error.type === "not_found") {
+        this.logger_.warn(
+          "SumUp webhook: ignoring a checkout ID that does not exist for this merchant.",
+        );
+        return { action: PaymentActions.NOT_SUPPORTED };
+      }
       this.logger_.error(
         `Error in ${ctx} for checkout ${checkoutId}: ${error.message}`,
       );
